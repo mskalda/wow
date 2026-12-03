@@ -8,7 +8,7 @@
 #    backup verification), nothing global
 #  * takes an automatic pre-upgrade backup when the deployed image revision changed
 #    (BACKUP_BEFORE_MIGRATION=1, default) and the databases already contain data
-WOW_SCRIPT=db-bootstrap
+WOW_SCRIPT="db-bootstrap"
 # shellcheck source=../lib/common.sh
 source /opt/wow/lib/common.sh
 

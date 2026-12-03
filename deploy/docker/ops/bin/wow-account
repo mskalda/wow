@@ -14,7 +14,7 @@
 # columns, SRP6 salt+verifier, realmcharacters init). Passwords are read from stdin, never
 # from argv, and never logged. Limits: username 1-17 letters/digits, password 1-16 chars.
 # GM levels: 0 player, 1 moderator, 2 gamemaster, 3 administrator.
-WOW_SCRIPT=account
+WOW_SCRIPT="account"
 # shellcheck source=../lib/common.sh
 source /opt/wow/lib/common.sh
 

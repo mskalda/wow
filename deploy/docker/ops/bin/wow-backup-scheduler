@@ -5,7 +5,7 @@
 #   BACKUP_TIME=04:30                daily run time, HH:MM in UTC
 #   BACKUP_RESTORE_TEST_WEEKDAY=0    1-7 (Mon-Sun): also run a scratch restore test on that day; 0 = never
 #   BACKUP_RETENTION_DAILY=14        see wow-backup
-WOW_SCRIPT=backup-scheduler
+WOW_SCRIPT="backup-scheduler"
 # shellcheck source=../lib/common.sh
 source /opt/wow/lib/common.sh
 

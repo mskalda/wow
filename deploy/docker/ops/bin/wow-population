@@ -3,7 +3,7 @@
 # Playerbots (bot accounts are identified by the Playerbots account prefix, default "rndbot").
 #
 # usage: wow-population [--detail]
-WOW_SCRIPT=population
+WOW_SCRIPT="population"
 # shellcheck source=../lib/common.sh
 source /opt/wow/lib/common.sh
 

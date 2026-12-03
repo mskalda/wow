@@ -16,7 +16,7 @@
 #                                  empty or "keep" = leave the stored MOTD unchanged
 #                                  (e.g. when it is managed in-game with .server set motd)
 # The "flag" column is left alone: the worldserver manages online/offline itself.
-WOW_SCRIPT=realm-config
+WOW_SCRIPT="realm-config"
 # shellcheck source=../lib/common.sh
 source /opt/wow/lib/common.sh
 

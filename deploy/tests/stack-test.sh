@@ -13,7 +13,7 @@
 set -uo pipefail
 
 DEPLOY="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$DEPLOY"
+cd "$DEPLOY" || exit 1
 : "${WOW_IMAGE_TAG:?set WOW_IMAGE_TAG}"
 REG="${WOW_IMAGE_REGISTRY:-ghcr.io/mskalda}"
 P="${WOWCI_PROJECT:-wowci}"

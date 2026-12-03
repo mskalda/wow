@@ -18,6 +18,8 @@ DB_CHARACTERS_NAME="${DB_CHARACTERS_NAME:-acore_characters}"
 DB_PLAYERBOTS_NAME="${DB_PLAYERBOTS_NAME:-acore_playerbots}"
 BACKUP_ROOT="${BACKUP_ROOT:-/backups}"
 WOW_TMP="${WOW_TMP:-/tmp/wow}"
+# VERIFY_DB_PREFIX is used by wow-backup-verify, which sources this file.
+# shellcheck disable=SC2034
 VERIFY_DB_PREFIX="wowverify_"
 
 mkdir -p "$WOW_TMP"

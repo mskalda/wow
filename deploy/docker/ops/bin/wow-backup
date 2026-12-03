@@ -12,7 +12,7 @@
 # Retention (pruning never touches anything except backup directories created by this tool):
 #   BACKUP_RETENTION_DAILY  (default 14) - number of "daily" backups to keep
 #   BACKUP_RETENTION_OTHER  (default 10) - number of other (manual / pre-upgrade / pre-restore) backups to keep
-WOW_SCRIPT=backup
+WOW_SCRIPT="backup"
 # shellcheck source=../lib/common.sh
 source /opt/wow/lib/common.sh
 

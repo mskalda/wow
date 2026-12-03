@@ -11,7 +11,7 @@
 # Stop the worldserver and authserver BEFORE restoring (wowctl restore does this for you).
 # Each target database is dropped and recreated from the dump; a safety backup of the
 # current state is taken first unless --no-safety-backup is given.
-WOW_SCRIPT=restore
+WOW_SCRIPT="restore"
 # shellcheck source=../lib/common.sh
 source /opt/wow/lib/common.sh
 

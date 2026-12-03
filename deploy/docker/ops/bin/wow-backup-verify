@@ -7,7 +7,7 @@
 # --restore-test:  additionally restores every dump into a disposable scratch database
 #                  (wowverify_<db>), compares the table count with the manifest and drops
 #                  the scratch database again. Production databases are never touched.
-WOW_SCRIPT=backup-verify
+WOW_SCRIPT="backup-verify"
 # shellcheck source=../lib/common.sh
 source /opt/wow/lib/common.sh
 
