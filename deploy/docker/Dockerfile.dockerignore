@@ -1,0 +1,23 @@
+# Build-context filter for deploy/docker/Dockerfile (BuildKit uses this file instead of
+# the repository's .dockerignore). Keep .git: the build bind-mounts it for the revision.
+/cmake-build-*/
+/build*/
+/out/
+/var/
+/env/dist/
+/env/user/
+/.env*
+/.cache/
+.idea
+.vscode
+.DS_Store
+# operator data that must never enter an image
+/deploy/.env
+/deploy/.env.*
+!/deploy/.env.example
+/deploy/backups/
+/deploy/client-data/
+/deploy/client/
+**/*.MPQ
+**/*.mpq
+**/*.sql.gz

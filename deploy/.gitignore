@@ -1,0 +1,10 @@
+# Operator-local files - never commit secrets, client data, game data or DB dumps.
+.env
+.env.*
+!.env.example
+backups/
+client-data/
+client/
+*.sql
+*.sql.gz
+docker-compose.override.yml

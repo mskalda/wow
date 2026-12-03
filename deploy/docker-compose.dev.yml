@@ -1,0 +1,35 @@
+# Development override: build all images from this checkout instead of pulling from GHCR.
+#
+#   cd deploy
+#   WOW_IMAGE_TAG=local docker compose --env-file .env \
+#     -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+#
+# BUILD_JOBS limits compile parallelism (default 2) so a build never starves the machine.
+# A full build from scratch takes 30-90 minutes and ~6 GB RAM with 2 jobs; ccache makes
+# rebuilds much faster. Do NOT build on the shared production VPS - use GHCR images there.
+
+x-build: &build
+  context: ..
+  dockerfile: deploy/docker/Dockerfile
+  args:
+    BUILD_JOBS: ${BUILD_JOBS:-2}
+    CTYPE: ${CTYPE:-RelWithDebInfo}
+    STRIP_BINARIES: ${STRIP_BINARIES:-1}
+    WOW_VERSION: ${WOW_IMAGE_TAG:-local}
+    WOW_REVISION: ${WOW_REVISION:-unknown}
+
+services:
+  db-init:
+    build: { <<: *build, target: ops }
+  realm-config:
+    build: { <<: *build, target: ops }
+  backup:
+    build: { <<: *build, target: ops }
+  db-import:
+    build: { <<: *build, target: db-import }
+  data-check:
+    build: { <<: *build, target: worldserver }
+  authserver:
+    build: { <<: *build, target: authserver }
+  worldserver:
+    build: { <<: *build, target: worldserver }

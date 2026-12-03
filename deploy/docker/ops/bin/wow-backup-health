@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# wow-backup-health - container healthcheck for the backup service.
+# Unhealthy when the last scheduled backup failed, or when the last success is older than
+# BACKUP_MAX_AGE_HOURS (default 30). Healthy before the very first scheduled run.
+set -uo pipefail
+status_file="${BACKUP_ROOT:-/backups}/.last-backup-status"
+[[ "${BACKUP_ENABLED:-1}" == "1" ]] || exit 0
+[[ -f "$status_file" ]] || exit 0
+read -r state when < "$status_file" || exit 1
+[[ "$state" == "ok" ]] || { echo "last backup state: ${state}"; exit 1; }
+age=$(( $(date -u +%s) - when ))
+max=$(( ${BACKUP_MAX_AGE_HOURS:-30} * 3600 ))
+(( age <= max )) || { echo "last successful backup is $((age / 3600))h old"; exit 1; }
+exit 0

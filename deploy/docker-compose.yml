@@ -1,0 +1,372 @@
+# mskalda/wow - production stack (AzerothCore WotLK 3.3.5a + Playerbots)
+#
+# Canonical compose file for both Coolify ("Docker Compose" build pack) and plain
+# `docker compose`. It only pulls prebuilt images (GHCR); nothing is compiled on the server.
+# Local source builds: add deploy/docker-compose.dev.yml (see docs/ARCHITECTURE.md).
+#
+#   cd deploy && cp .env.example .env && $EDITOR .env
+#   docker compose --env-file .env -f docker-compose.yml up -d
+#
+# Start order (enforced with depends_on):
+#   database (healthy) -> db-init -> db-import -> realm-config -> authserver
+#                                                      data-check -> worldserver
+#   db-init -> backup (long-running scheduler)
+# One-shot services (db-init, db-import, realm-config, data-check) exit 0 when done and
+# are re-run, idempotently, on every deploy.
+#
+# Security defaults: game ports bind to 127.0.0.1 unless AUTH_BIND_ADDRESS /
+# WORLD_BIND_ADDRESS are set; the database is never published; SOAP, RA and the
+# Playerbots command server are forced off; no privileged containers, no docker socket.
+
+name: wow
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-security: &security
+  - no-new-privileges:true
+
+services:
+  database:
+    image: ${DB_IMAGE:-mysql:8.4.11@sha256:0f51e63e537a1f176423fa03ef559aabe6fa4372a53160a44bc7e75da7d15364}
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?}
+      TZ: Etc/UTC
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-name-resolve
+      - --disable-log-bin
+      - --max-connections=${DB_MAX_CONNECTIONS:-200}
+      - --max-allowed-packet=64M
+      - --innodb-buffer-pool-size=${DB_INNODB_BUFFER_POOL_SIZE:-1G}
+      - --innodb-log-buffer-size=32M
+      - --innodb-flush-log-at-trx-commit=${DB_INNODB_FLUSH_LOG_AT_TRX_COMMIT:-1}
+      - --innodb-io-capacity=${DB_INNODB_IO_CAPACITY:-500}
+      - --log-error-verbosity=2
+    volumes:
+      - db-data:/var/lib/mysql
+    networks:
+      - backend
+    healthcheck:
+      # mysqladmin ping succeeds once the server accepts TCP connections (not during the
+      # image's own --skip-networking initialisation phase).
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 120s
+      start_interval: 5s
+    stop_grace_period: 120s
+    cpus: ${DB_CPUS:-2}
+    mem_limit: ${DB_MEMORY:-2g}
+    memswap_limit: ${DB_MEMORY:-2g}
+    pids_limit: 1024
+    security_opt: *security
+    logging: *logging
+
+  # One-shot: create the 4 databases + least-privilege app user, pre-upgrade backup.
+  db-init:
+    image: ${WOW_IMAGE_REGISTRY:-ghcr.io/mskalda}/wow-ops:${WOW_IMAGE_TAG:?}
+    restart: "no"
+    command: ["wow-db-bootstrap"]
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      DB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?}
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:?}
+      BACKUP_BEFORE_MIGRATION: ${BACKUP_BEFORE_MIGRATION:-1}
+      BACKUP_MIN_FREE_MB: ${BACKUP_MIN_FREE_MB:-2048}
+    volumes:
+      - ${BACKUP_PATH:-./backups}:/backups
+    networks:
+      - backend
+    cpus: 1.0
+    mem_limit: 512m
+    memswap_limit: 512m
+    security_opt: *security
+    logging: *logging
+
+  # One-shot: create/upgrade acore_auth, acore_world, acore_characters (core + module SQL).
+  db-import:
+    image: ${WOW_IMAGE_REGISTRY:-ghcr.io/mskalda}/wow-db-import:${WOW_IMAGE_TAG:?}
+    restart: "no"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      AC_LOGIN_DATABASE_INFO: "database;3306;acore;${DB_APP_PASSWORD:?};acore_auth"
+      AC_WORLD_DATABASE_INFO: "database;3306;acore;${DB_APP_PASSWORD:?};acore_world"
+      AC_CHARACTER_DATABASE_INFO: "database;3306;acore;${DB_APP_PASSWORD:?};acore_characters"
+      AC_UPDATES_ENABLE_DATABASES: "7"
+      AC_UPDATES_AUTO_SETUP: "1"
+      AC_UPDATES_ALLOWED_MODULES: "all"
+      DBIMPORT_CONF_OVERRIDES: ${DBIMPORT_CONF_OVERRIDES:-}
+    networks:
+      - backend
+    cpus: 1.0
+    mem_limit: 1g
+    memswap_limit: 1g
+    cap_drop: [ALL]
+    security_opt: *security
+    logging: *logging
+
+  # One-shot: write acore_auth.realmlist (name, public address, port, type) from REALM_*.
+  realm-config:
+    image: ${WOW_IMAGE_REGISTRY:-ghcr.io/mskalda}/wow-ops:${WOW_IMAGE_TAG:?}
+    restart: "no"
+    command: ["wow-realm-config"]
+    depends_on:
+      db-import:
+        condition: service_completed_successfully
+    environment:
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:?}
+      REALM_ID: ${REALM_ID:-1}
+      REALM_NAME: ${REALM_NAME:-Azeroth}
+      REALM_ADDRESS: ${REALM_ADDRESS:-127.0.0.1}
+      REALM_LOCAL_ADDRESS: ${REALM_LOCAL_ADDRESS:-}
+      REALM_LOCAL_SUBNET_MASK: ${REALM_LOCAL_SUBNET_MASK:-255.255.255.0}
+      REALM_PORT: ${WORLD_PUBLIC_PORT:-8085}
+      REALM_TYPE: ${REALM_TYPE:-1}
+      REALM_TIMEZONE: ${REALM_TIMEZONE:-1}
+      REALM_ALLOWED_SECURITY_LEVEL: ${REALM_ALLOWED_SECURITY_LEVEL:-0}
+      REALM_MOTD: ${REALM_MOTD:-Welcome to Azeroth! Many characters here are AI-controlled Playerbots, not human players.}
+    networks:
+      - backend
+    cpus: 0.25
+    mem_limit: 128m
+    memswap_limit: 128m
+    security_opt: *security
+    logging: *logging
+
+  # One-shot: verify extracted client data (dbc/maps/vmaps/mmaps) as the worldserver uid.
+  data-check:
+    image: ${WOW_IMAGE_REGISTRY:-ghcr.io/mskalda}/wow-worldserver:${WOW_IMAGE_TAG:?}
+    restart: "no"
+    command: ["--check-data"]
+    volumes:
+      - ${CLIENT_DATA_PATH:-./client-data}:/azerothcore/env/dist/data:ro
+    networks:
+      - backend
+    cpus: 0.5
+    mem_limit: 256m
+    memswap_limit: 256m
+    cap_drop: [ALL]
+    security_opt: *security
+    logging: *logging
+
+  authserver:
+    image: ${WOW_IMAGE_REGISTRY:-ghcr.io/mskalda}/wow-authserver:${WOW_IMAGE_TAG:?}
+    restart: unless-stopped
+    depends_on:
+      database:
+        condition: service_healthy
+      realm-config:
+        condition: service_completed_successfully
+    environment:
+      AC_LOGIN_DATABASE_INFO: "database;3306;acore;${DB_APP_PASSWORD:?};acore_auth"
+      AC_UPDATES_ENABLE_DATABASES: "0"
+      AC_WRONG_PASS_MAX_COUNT: ${AUTH_WRONG_PASS_MAX_COUNT:-5}
+      AC_WRONG_PASS_BAN_TIME: ${AUTH_WRONG_PASS_BAN_TIME:-600}
+      AC_WRONG_PASS_BAN_TYPE: ${AUTH_WRONG_PASS_BAN_TYPE:-0}
+      AUTHSERVER_CONF_OVERRIDES: ${AUTHSERVER_CONF_OVERRIDES:-}
+    ports:
+      # Raw TCP game protocol - never put this behind an HTTP(S) reverse proxy.
+      - "${AUTH_BIND_ADDRESS:-127.0.0.1}:${AUTH_PUBLIC_PORT:-3724}:3724"
+    volumes:
+      - auth-logs:/azerothcore/env/dist/logs
+    networks:
+      - backend
+      - edge
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3724"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+      start_interval: 5s
+    stop_grace_period: 30s
+    cpus: ${AUTHSERVER_CPUS:-0.5}
+    mem_limit: ${AUTHSERVER_MEMORY:-256m}
+    memswap_limit: ${AUTHSERVER_MEMORY:-256m}
+    pids_limit: 256
+    cap_drop: [ALL]
+    security_opt: *security
+    ulimits:
+      core: 0
+    logging: *logging
+
+  worldserver:
+    image: ${WOW_IMAGE_REGISTRY:-ghcr.io/mskalda}/wow-worldserver:${WOW_IMAGE_TAG:?}
+    restart: unless-stopped
+    depends_on:
+      database:
+        condition: service_healthy
+      realm-config:
+        condition: service_completed_successfully
+      data-check:
+        condition: service_completed_successfully
+    environment:
+      # --- databases (core migrations run in db-import; Playerbots manages its own DB) ---
+      AC_LOGIN_DATABASE_INFO: "database;3306;acore;${DB_APP_PASSWORD:?};acore_auth"
+      AC_WORLD_DATABASE_INFO: "database;3306;acore;${DB_APP_PASSWORD:?};acore_world"
+      AC_CHARACTER_DATABASE_INFO: "database;3306;acore;${DB_APP_PASSWORD:?};acore_characters"
+      AC_PLAYERBOTS_DATABASE_INFO: "database;3306;acore;${DB_APP_PASSWORD:?};acore_playerbots"
+      AC_UPDATES_ENABLE_DATABASES: "0"
+      AC_PLAYERBOTS_UPDATES_ENABLE_DATABASES: "1"
+      # --- realm ---
+      AC_REALM_ID: ${REALM_ID:-1}
+      AC_GAME_TYPE: ${REALM_TYPE:-1}
+      AC_REALM_ZONE: ${REALM_TIMEZONE:-1}
+      AC_MAX_PLAYER_LEVEL: ${MAX_PLAYER_LEVEL:-80}
+      AC_START_PLAYER_LEVEL: ${START_PLAYER_LEVEL:-1}
+      # --- rates (3x XP, everything else retail 1x) ---
+      AC_RATE_XP_KILL: ${RATE_XP_KILL:-3}
+      AC_RATE_XP_QUEST: ${RATE_XP_QUEST:-3}
+      AC_RATE_XP_QUEST_DF: ${RATE_XP_QUEST:-3}
+      AC_RATE_XP_EXPLORE: ${RATE_XP_EXPLORE:-3}
+      AC_RATE_REPUTATION_GAIN: ${RATE_REPUTATION:-1}
+      AC_RATE_DROP_MONEY: ${RATE_DROP_MONEY:-1}
+      AC_RATE_DROP_ITEM_POOR: ${RATE_DROP_ITEMS:-1}
+      AC_RATE_DROP_ITEM_NORMAL: ${RATE_DROP_ITEMS:-1}
+      AC_RATE_DROP_ITEM_UNCOMMON: ${RATE_DROP_ITEMS:-1}
+      AC_RATE_DROP_ITEM_RARE: ${RATE_DROP_ITEMS:-1}
+      AC_RATE_DROP_ITEM_EPIC: ${RATE_DROP_ITEMS:-1}
+      AC_RATE_DROP_ITEM_LEGENDARY: ${RATE_DROP_ITEMS:-1}
+      AC_RATE_DROP_ITEM_ARTIFACT: ${RATE_DROP_ITEMS:-1}
+      AC_RATE_DROP_ITEM_REFERENCED: ${RATE_DROP_ITEMS:-1}
+      AC_SKILL_GAIN_CRAFTING: ${SKILL_GAIN_CRAFTING:-1}
+      AC_SKILL_GAIN_GATHERING: ${SKILL_GAIN_GATHERING:-1}
+      AC_RATE_HONOR: ${RATE_HONOR:-1}
+      # --- performance ---
+      AC_MAP_UPDATE_THREADS: ${WORLDSERVER_MAP_THREADS:-4}
+      # --- admin surfaces: console via FIFO only (docker exec); no network admin endpoints ---
+      AC_CONSOLE_ENABLE: "1"
+      AC_SOAP_ENABLED: "0"
+      AC_RA_ENABLE: "0"
+      AC_PLAYERBOTS_COMMAND_SERVER_PORT: "0"
+      # --- logging ---
+      AC_LOGGER_PLAYERBOTS: "${PLAYERBOTS_LOG_LEVEL:-4},Console Playerbots"
+      # --- Playerbots (see docs/PLAYERBOTS.md; population changes need only a restart) ---
+      AC_PLAYERBOTS_ENABLED: ${PLAYERBOTS_ENABLED:-1}
+      AC_PLAYERBOTS_RANDOM_BOT_AUTOLOGIN: ${PLAYERBOTS_RANDOM_BOT_AUTOLOGIN:-1}
+      AC_PLAYERBOTS_MIN_RANDOM_BOTS: ${PLAYERBOTS_MIN_BOTS:-50}
+      AC_PLAYERBOTS_MAX_RANDOM_BOTS: ${PLAYERBOTS_MAX_BOTS:-50}
+      AC_PLAYERBOTS_RANDOM_BOT_ALLIANCE_RATIO: ${PLAYERBOTS_ALLIANCE_RATIO:-50}
+      AC_PLAYERBOTS_RANDOM_BOT_HORDE_RATIO: ${PLAYERBOTS_HORDE_RATIO:-50}
+      AC_PLAYERBOTS_RANDOM_BOT_MIN_LEVEL: ${PLAYERBOTS_MIN_LEVEL:-1}
+      AC_PLAYERBOTS_RANDOM_BOT_MAX_LEVEL: ${PLAYERBOTS_MAX_LEVEL:-80}
+      AC_PLAYERBOTS_ADD_CLASS_ACCOUNT_POOL_SIZE: ${PLAYERBOTS_ADDCLASS_ACCOUNTS:-10}
+      AC_PLAYERBOTS_RANDOM_BOTS_PER_INTERVAL: ${PLAYERBOTS_BOTS_PER_INTERVAL:-60}
+      AC_PLAYERBOTS_RANDOM_BOT_JOIN_LFG: ${PLAYERBOTS_JOIN_LFG:-1}
+      AC_PLAYERBOTS_RANDOM_BOT_JOIN_BG: ${PLAYERBOTS_JOIN_BG:-1}
+      AC_PLAYERBOTS_RANDOM_BOT_AUTO_JOIN_BG: ${PLAYERBOTS_AUTO_JOIN_BG:-0}
+      AC_PLAYERBOTS_BOT_ACTIVE_ALONE: ${PLAYERBOTS_ACTIVE_ALONE_PERCENT:-10}
+      AC_PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER: ${PLAYERBOTS_DISABLED_WITHOUT_REAL_PLAYER:-0}
+      # Non-GM players may only use "init=auto" (gear matching their own level/gear): no free epics
+      AC_PLAYERBOTS_AUTO_INIT_ONLY: ${PLAYERBOTS_AUTO_INIT_ONLY:-1}
+      AC_PLAYERBOTS_MAX_ADDED_BOTS: ${PLAYERBOTS_MAX_ADDED_BOTS:-40}
+      # --- Auction House bot (mod-ah-bot-plus); seller stays OFF until AHBOT_GUIDS is set ---
+      AC_AUCTION_HOUSE_BOT_ENABLE_SELLER: ${AHBOT_ENABLE_SELLER:-false}
+      AC_AUCTION_HOUSE_BOT_BUYER_ENABLED: ${AHBOT_ENABLE_BUYER:-false}
+      AC_AUCTION_HOUSE_BOT_GUIDS: ${AHBOT_GUIDS:-0}
+      AC_AUCTION_HOUSE_BOT_ITEMS_PER_CYCLE: ${AHBOT_ITEMS_PER_CYCLE:-75}
+      AC_AUCTION_HOUSE_BOT_MINUTES_BETWEEN_SELL_CYCLE: ${AHBOT_SELL_CYCLE_MINUTES:-3:10}
+      AC_AUCTION_HOUSE_BOT_MINUTES_BETWEEN_BUY_CYCLE: ${AHBOT_BUY_CYCLE_MINUTES:-5:15}
+      AC_AUCTION_HOUSE_BOT_ALLIANCE_MIN_ITEMS: ${AHBOT_MIN_ITEMS:-1500}
+      AC_AUCTION_HOUSE_BOT_ALLIANCE_MAX_ITEMS: ${AHBOT_MAX_ITEMS:-2500}
+      AC_AUCTION_HOUSE_BOT_HORDE_MIN_ITEMS: ${AHBOT_MIN_ITEMS:-1500}
+      AC_AUCTION_HOUSE_BOT_HORDE_MAX_ITEMS: ${AHBOT_MAX_ITEMS:-2500}
+      AC_AUCTION_HOUSE_BOT_NEUTRAL_MIN_ITEMS: ${AHBOT_NEUTRAL_MIN_ITEMS:-500}
+      AC_AUCTION_HOUSE_BOT_NEUTRAL_MAX_ITEMS: ${AHBOT_NEUTRAL_MAX_ITEMS:-1000}
+      AC_AUCTION_HOUSE_BOT_LISTED_ITEM_LEVEL_RESTRICT_ENABLED: "true"
+      AC_AUCTION_HOUSE_BOT_LISTED_ITEM_LEVEL_RESTRICT_MAX_ITEM_LEVEL: ${AHBOT_MAX_ITEM_LEVEL:-187}
+      AC_AUCTION_HOUSE_BOT_LIST_PROPORTION_CATEGORY_WEAPON_QUALITY_EPIC: ${AHBOT_EPIC_GEAR_PROPORTION:-1}
+      AC_AUCTION_HOUSE_BOT_LIST_PROPORTION_CATEGORY_ARMOR_QUALITY_EPIC: ${AHBOT_EPIC_GEAR_PROPORTION:-1}
+      # --- free-form "Key = Value" lines for anything else (logged by key name only) ---
+      WORLDSERVER_CONF_OVERRIDES: ${WORLDSERVER_CONF_OVERRIDES:-}
+      PLAYERBOTS_CONF_OVERRIDES: ${PLAYERBOTS_CONF_OVERRIDES:-}
+      AHBOT_CONF_OVERRIDES: ${AHBOT_CONF_OVERRIDES:-}
+    ports:
+      # Raw TCP game protocol - never put this behind an HTTP(S) reverse proxy.
+      - "${WORLD_BIND_ADDRESS:-127.0.0.1}:${WORLD_PUBLIC_PORT:-8085}:8085"
+    volumes:
+      - ${CLIENT_DATA_PATH:-./client-data}:/azerothcore/env/dist/data:ro
+      - world-logs:/azerothcore/env/dist/logs
+    networks:
+      - backend
+      - edge
+    healthcheck:
+      # The world port opens only after maps, DBs and scripts are loaded. First start with
+      # bot creation can take several minutes, hence the long start period.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8085"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 1200s
+      start_interval: 15s
+    # SIGTERM -> graceful shutdown (players and bots are saved); give it time.
+    stop_grace_period: 300s
+    cpus: ${WORLDSERVER_CPUS:-4}
+    mem_limit: ${WORLDSERVER_MEMORY:-6g}
+    memswap_limit: ${WORLDSERVER_MEMORY:-6g}
+    pids_limit: 1024
+    cap_drop: [ALL]
+    security_opt: *security
+    ulimits:
+      core: 0
+    logging: *logging
+
+  # Long-running: daily compressed + verified backups of all four databases (and the home of
+  # the admin tools used by deploy/bin/wowctl via `docker exec`).
+  backup:
+    image: ${WOW_IMAGE_REGISTRY:-ghcr.io/mskalda}/wow-ops:${WOW_IMAGE_TAG:?}
+    restart: unless-stopped
+    command: ["wow-backup-scheduler"]
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:?}
+      BACKUP_ENABLED: ${BACKUP_ENABLED:-1}
+      BACKUP_TIME: ${BACKUP_TIME:-04:30}
+      BACKUP_RETENTION_DAILY: ${BACKUP_RETENTION_DAILY:-14}
+      BACKUP_RETENTION_OTHER: ${BACKUP_RETENTION_OTHER:-10}
+      BACKUP_RESTORE_TEST_WEEKDAY: ${BACKUP_RESTORE_TEST_WEEKDAY:-7}
+      BACKUP_MAX_AGE_HOURS: ${BACKUP_MAX_AGE_HOURS:-30}
+      BACKUP_MIN_FREE_MB: ${BACKUP_MIN_FREE_MB:-2048}
+      ACCOUNT_EXPANSION: "2"
+    volumes:
+      - ${BACKUP_PATH:-./backups}:/backups
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "wow-backup-health"]
+      interval: 5m
+      timeout: 30s
+      retries: 2
+      start_period: 2m
+      start_interval: 10s
+    stop_grace_period: 60s
+    cpus: ${BACKUP_CPUS:-1.0}
+    mem_limit: ${BACKUP_MEMORY:-512m}
+    memswap_limit: ${BACKUP_MEMORY:-512m}
+    pids_limit: 256
+    security_opt: *security
+    logging: *logging
+
+volumes:
+  db-data:
+  auth-logs:
+  world-logs:
+
+networks:
+  # No route to the outside world; only the game servers are additionally on "edge".
+  backend:
+    internal: true
+  edge:

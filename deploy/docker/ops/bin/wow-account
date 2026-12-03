@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# wow-account - account administration without sending passwords through the game console.
+#
+# usage:
+#   wow-account create <username> [--gm 0-3] [--email ADDRESS]   (password: stdin / prompt)
+#   wow-account password <username>                              (password: stdin / prompt)
+#   wow-account gm <username> <0-3> [realmId|-1]                 (offline fallback; prefer
+#                                                                  'wowctl account gm' which uses
+#                                                                  the live console command)
+#   wow-account list [--all]                                     (--all includes bot accounts)
+#   wow-account info <username>
+#
+# Accounts are written exactly like AccountMgr::CreateAccount / ChangePassword do (same
+# columns, SRP6 salt+verifier, realmcharacters init). Passwords are read from stdin, never
+# from argv, and never logged. Limits: username 1-17 letters/digits, password 1-16 chars.
+# GM levels: 0 player, 1 moderator, 2 gamemaster, 3 administrator.
+WOW_SCRIPT=account
+# shellcheck source=../lib/common.sh
+source /opt/wow/lib/common.sh
+
+SRP6=/opt/wow/lib/srp6.py
+BOT_PREFIX="${PLAYERBOTS_ACCOUNT_PREFIX:-rndbot}"
+BOT_PREFIX="${BOT_PREFIX^^}"
+[[ "$BOT_PREFIX" =~ ^[A-Z0-9_]{1,16}$ ]] || die "invalid PLAYERBOTS_ACCOUNT_PREFIX"
+
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+valid_user() {
+  [[ "$1" =~ ^[A-Za-z0-9]{1,17}$ ]] || die "username must be 1-17 ASCII letters/digits"
+  local u="${1^^}"
+  [[ "$u" != "${BOT_PREFIX}"* ]] || die "usernames starting with the bot prefix '${BOT_PREFIX}' are reserved for Playerbots"
+  printf '%s' "$u"
+}
+
+read_password() {
+  local p1 p2
+  if [[ -t 0 ]]; then
+    read -r -s -p "Password (1-16 chars): " p1; echo >&2
+    read -r -s -p "Repeat password: " p2; echo >&2
+    [[ "$p1" == "$p2" ]] || die "passwords do not match"
+  else
+    IFS= read -r p1 || true
+  fi
+  [[ -n "$p1" ]] || die "empty password"
+  printf '%s\n' "$p1"
+}
+
+account_id() { sql_app "$DB_AUTH_NAME" -e "SELECT id FROM account WHERE username='$1';"; }
+
+set_gm() { # USER_UPPER LEVEL REALM
+  local user="$1" level="$2" realm="$3" id
+  [[ "$level" =~ ^[0-3]$ ]] || die "GM level must be 0-3"
+  [[ "$realm" =~ ^(-1|[0-9]{1,3})$ ]] || die "realm id must be -1 (all) or a number"
+  id="$(account_id "$user")"
+  [[ -n "$id" ]] || die "account ${user} does not exist"
+  # Same statements as the core (LOGIN_DEL_ACCOUNT_ACCESS_BY_REALM / LOGIN_INS_ACCOUNT_ACCESS).
+  sql_app "$DB_AUTH_NAME" -e "DELETE FROM account_access WHERE id=${id} AND (RealmID=${realm} OR RealmID=-1);"
+  if (( level > 0 )); then
+    sql_app "$DB_AUTH_NAME" -e "INSERT INTO account_access (id, gmlevel, RealmID) VALUES (${id}, ${level}, ${realm});"
+  fi
+  log "account ${user}: GM level ${level} on realm ${realm} (takes effect at next login)"
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  create)
+    [[ $# -ge 1 ]] || usage 2
+    user="$(valid_user "$1")"; shift
+    gm=0; email=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --gm) gm="$2"; shift 2 ;;
+        --email) email="$2"; shift 2 ;;
+        *) die "unknown option $1" ;;
+      esac
+    done
+    [[ "$gm" =~ ^[0-3]$ ]] || die "--gm must be 0-3"
+    [[ -z "$email" || "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "invalid email"
+    email="${email^^}"
+    wait_for_db app_cnf 60
+    [[ -z "$(account_id "$user")" ]] || die "account ${user} already exists"
+    read -r salt verifier < <(read_password | python3 "$SRP6" make "$user") || die "could not compute SRP6 data"
+    [[ "$salt" =~ ^[0-9a-f]{64}$ && "$verifier" =~ ^[0-9a-f]{64}$ ]] || die "SRP6 computation failed"
+    expansion="${ACCOUNT_EXPANSION:-2}"
+    [[ "$expansion" =~ ^[0-2]$ ]] || die "ACCOUNT_EXPANSION must be 0-2"
+    sql_app "$DB_AUTH_NAME" <<SQL
+INSERT INTO account (username, salt, verifier, expansion, reg_mail, email, joindate)
+VALUES ('${user}', UNHEX('${salt}'), UNHEX('${verifier}'), ${expansion}, '${email}', '${email}', NOW());
+INSERT INTO realmcharacters (realmid, acctid, numchars)
+  SELECT realmlist.id, account.id, 0 FROM realmlist, account
+  LEFT JOIN realmcharacters ON acctid = account.id WHERE acctid IS NULL;
+SQL
+    log "account ${user} created (id $(account_id "$user"))"
+    (( gm > 0 )) && set_gm "$user" "$gm" "${REALM_ID_FOR_GM:--1}"
+    ;;
+  password)
+    [[ $# -eq 1 ]] || usage 2
+    user="$(valid_user "$1")"
+    wait_for_db app_cnf 60
+    id="$(account_id "$user")"
+    [[ -n "$id" ]] || die "account ${user} does not exist"
+    read -r salt verifier < <(read_password | python3 "$SRP6" make "$user") || die "could not compute SRP6 data"
+    [[ "$salt" =~ ^[0-9a-f]{64}$ && "$verifier" =~ ^[0-9a-f]{64}$ ]] || die "SRP6 computation failed"
+    # Same as LOGIN_UPD_LOGON; also clears the stored session key so old sessions cannot resume.
+    sql_app "$DB_AUTH_NAME" -e "UPDATE account SET salt=UNHEX('${salt}'), verifier=UNHEX('${verifier}'), session_key=NULL WHERE id=${id};"
+    log "password changed for ${user}"
+    ;;
+  gm)
+    [[ $# -ge 2 ]] || usage 2
+    user="$(valid_user "$1")"
+    wait_for_db app_cnf 60
+    set_gm "$user" "$2" "${3:--1}"
+    ;;
+  list)
+    wait_for_db app_cnf 60
+    filter="WHERE a.username NOT LIKE '${BOT_PREFIX}%'"
+    [[ "${1:-}" == "--all" ]] && filter=""
+    printf '%-6s %-18s %-3s %-6s %-20s %s\n' ID USERNAME GM ONLINE LAST_LOGIN LOCKED
+    sql_app "$DB_AUTH_NAME" -e "SELECT a.id, a.username, COALESCE(MAX(aa.gmlevel),0), a.online, COALESCE(a.last_login,'-'), a.locked
+      FROM account a LEFT JOIN account_access aa ON aa.id = a.id ${filter}
+      GROUP BY a.id ORDER BY a.id;" \
+      | while IFS=$'\t' read -r id u g o l k; do printf '%-6s %-18s %-3s %-6s %-20s %s\n' "$id" "$u" "$g" "$o" "$l" "$k"; done
+    ;;
+  info)
+    [[ $# -eq 1 ]] || usage 2
+    user="$(valid_user "$1")"
+    wait_for_db app_cnf 60
+    sql_app "$DB_AUTH_NAME" -e "SELECT CONCAT('id=',a.id,' username=',a.username,' gm=',COALESCE(MAX(aa.gmlevel),0),
+      ' expansion=',a.expansion,' online=',a.online,' locked=',a.locked,' joined=',a.joindate,' last_login=',COALESCE(a.last_login,'-'),
+      ' characters=',(SELECT COUNT(*) FROM \`${DB_CHARACTERS_NAME}\`.characters c WHERE c.account=a.id))
+      FROM account a LEFT JOIN account_access aa ON aa.id=a.id WHERE a.username='${user}' GROUP BY a.id;"
+    ;;
+  ""|-h|--help|help) usage 0 ;;
+  *) die "unknown command '${cmd}' (try --help)" ;;
+esac

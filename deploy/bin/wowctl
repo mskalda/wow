@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# wowctl - host-side administration for the mskalda/wow stack.
+#
+# Works with plain `docker compose` deployments and with Coolify (containers are found by
+# their compose service labels, so Coolify's generated names do not matter). Needs only the
+# docker CLI on the host; everything else runs inside the stack's own containers:
+#   * SQL-based tools run in the "backup" container (wow-ops image, has DB credentials)
+#   * console commands go to the worldserver through its console FIFO (no network endpoint)
+#
+# usage: wowctl [-p PROJECT] <command> [args]
+#
+# Status
+#   status                         containers, health, CPU/memory usage and limits
+#   logs <service> [docker-logs-args]   e.g. wowctl logs worldserver --since 10m -f
+#   info                           worldserver "server info" (uptime, players, update diff)
+#   population [--detail]          online real players vs. Playerbots (from the database)
+#   bots                           Playerbots statistics ("playerbots rndbot stats")
+# Accounts (passwords are read from the terminal / stdin, never from arguments)
+#   account create <user> [--gm 0-3] [--email ADDR]
+#   account password <user>
+#   account gm <user> <0-3> [realmId|-1]
+#   account list [--all]           --all includes Playerbots accounts
+#   account info <user>
+# Server control
+#   console <command...>           send one console command, print its output
+#   announce <message...>          server-wide announcement
+#   save                           save all online players ("saveall")
+#   restart-world [seconds]        graceful restart with in-game countdown (default 60)
+#   stop-world [seconds]           graceful shutdown with countdown; stays stopped
+#   start-world                    start a worldserver stopped with stop-world
+# Backups (docs/BACKUP_RESTORE.md)
+#   backup [--label NAME]          manual backup now (label default: manual)
+#   backups                        list backups
+#   verify-backup <name|latest> [--restore-test]
+#   restore <name> [--db NAME]...  EXPLICIT restore; stops world/auth servers, asks for
+#                                  confirmation, takes a safety backup first
+# Client data
+#   extract-data --client DIR --output DIR [--tag TAG] [--threads N]
+set -euo pipefail
+
+PROJECT="${WOW_PROJECT:-}"
+CONSOLE_WAIT="${WOWCTL_CONSOLE_WAIT:-2}"
+
+die()  { printf 'wowctl: %s\n' "$*" >&2; exit 1; }
+info() { printf 'wowctl: %s\n' "$*" >&2; }
+usage() { sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+command -v docker >/dev/null 2>&1 || die "docker CLI not found"
+
+# --- container discovery ----------------------------------------------------------------
+# Projects that contain a wow worldserver or wow-ops container.
+detect_project() {
+  docker ps -a --filter "label=com.docker.compose.service=backup" \
+    --format '{{.Label "com.docker.compose.project"}} {{.Image}}' 2>/dev/null \
+    | awk '$2 ~ /wow-ops/ {print $1}' | sort -u
+}
+
+resolve_project() {
+  [[ -n "$PROJECT" ]] && return 0
+  local found n
+  found="$(detect_project)"
+  n="$(printf '%s' "$found" | grep -c . || true)"
+  if [[ "$n" == "1" ]]; then
+    PROJECT="$found"
+  elif [[ "$n" == "0" ]]; then
+    die "no wow stack found (no wow-ops 'backup' container). Is the stack deployed? Use -p PROJECT."
+  else
+    die "several wow stacks found: $(echo "$found" | tr '\n' ' ')- choose one with -p PROJECT"
+  fi
+}
+
+# container SERVICE [all] -> container id (running only unless "all")
+container() {
+  resolve_project
+  local flag=() id
+  [[ "${2:-}" == "all" ]] && flag=(-a)
+  id="$(docker ps "${flag[@]}" -q \
+        --filter "label=com.docker.compose.project=${PROJECT}" \
+        --filter "label=com.docker.compose.service=$1" | head -n1)"
+  printf '%s' "$id"
+}
+
+need() { # need SERVICE -> id of the running container or die
+  local id; id="$(container "$1")"
+  [[ -n "$id" ]] || die "service '$1' is not running in project '${PROJECT}'"
+  printf '%s' "$id"
+}
+
+ops_exec() { # ops_exec [docker-exec-flags...] -- cmd...
+  local flags=()
+  while [[ $# -gt 0 && "$1" != "--" ]]; do flags+=("$1"); shift; done
+  shift
+  docker exec "${flags[@]}" "$(need backup)" "$@"
+}
+
+interactive_flags() { if [[ -t 0 && -t 1 ]]; then echo "-it"; else echo "-i"; fi; }
+
+# --- console ------------------------------------------------------------------------------
+console() {
+  [[ $# -gt 0 ]] || die "usage: wowctl console <command...>"
+  local ws since
+  ws="$(need worldserver)"
+  since="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
+  docker exec "$ws" wow-console "$@"
+  sleep "$CONSOLE_WAIT"
+  # The worldserver prints command output on its stdout (= container log). Drop the echoed
+  # prompt lines; show the rest.
+  docker logs --since "$since" "$ws" 2>&1 | sed -e 's/^AC> *//' | grep -v '^[[:space:]]*$' || true
+}
+
+# --- commands -----------------------------------------------------------------------------
+cmd_status() {
+  resolve_project
+  echo "project: ${PROJECT}"
+  docker ps -a --filter "label=com.docker.compose.project=${PROJECT}" \
+    --format 'table {{.Label "com.docker.compose.service"}}\t{{.Status}}\t{{.Image}}\t{{.Ports}}'
+  local ids
+  ids="$(docker ps -q --filter "label=com.docker.compose.project=${PROJECT}")"
+  if [[ -n "$ids" ]]; then
+    echo
+    # shellcheck disable=SC2086
+    docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.PIDs}}' $ids
+    echo
+    printf '%-24s %-8s %-10s %-8s %s\n' CONTAINER CPUS MEMORY RESTARTS OOMKILLED
+    # shellcheck disable=SC2086
+    docker inspect --format '{{.Name}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.RestartCount}} {{.State.OOMKilled}}' $ids \
+      | while read -r n c m r o; do
+          printf '%-24s %-8s %-10s %-8s %s\n' "${n#/}" \
+            "$(awk -v c="$c" 'BEGIN{ if (c==0) print "-"; else printf "%.2f", c/1e9 }')" \
+            "$(awk -v m="$m" 'BEGIN{ if (m==0) print "-"; else printf "%dMiB", m/1048576 }')" "$r" "$o"
+        done
+  fi
+}
+
+cmd_account() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    create|password)
+      [[ $# -ge 1 ]] || die "usage: wowctl account ${sub} <user> ..."
+      # shellcheck disable=SC2046
+      ops_exec $(interactive_flags) -- wow-account "$sub" "$@"
+      ;;
+    gm)
+      [[ $# -ge 2 ]] || die "usage: wowctl account gm <user> <0-3> [realmId|-1]"
+      [[ "$1" =~ ^[A-Za-z0-9]{1,17}$ ]] || die "invalid user name"
+      [[ "$2" =~ ^[0-3]$ ]] || die "GM level must be 0-3"
+      [[ "${3:--1}" =~ ^(-1|[0-9]{1,3})$ ]] || die "invalid realm id"
+      if [[ -n "$(container worldserver)" ]]; then
+        # Live command: also updates the security level of an online session.
+        console account set gmlevel "$1" "$2" "${3:--1}"
+      else
+        ops_exec -- wow-account gm "$1" "$2" "${3:--1}"
+      fi
+      ;;
+    list|info)
+      ops_exec -- wow-account "$sub" "$@"
+      ;;
+    *) die "usage: wowctl account create|password|gm|list|info ..." ;;
+  esac
+}
+
+wait_exit() { # wait_exit ID TIMEOUT
+  local id="$1" t="$2" i=0
+  while [[ "$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null)" == "true" ]]; do
+    (( i >= t )) && return 1
+    sleep 5; i=$((i + 5))
+  done
+  return 0
+}
+
+cmd_stop_world() {
+  local secs="${1:-60}" ws
+  [[ "$secs" =~ ^[0-9]+$ ]] || die "seconds must be a number"
+  ws="$(need worldserver)"
+  # Prevent the restart policy from bringing it back after the clean exit.
+  docker update --restart=no "$ws" >/dev/null
+  info "worldserver shutting down in ${secs}s (players are warned in-game and saved)"
+  docker exec "$ws" wow-console "server shutdown ${secs}"
+  if ! wait_exit "$ws" $((secs + 300)); then
+    info "still running after $((secs + 300))s - sending SIGTERM (graceful)"
+    docker stop -t 300 "$ws" >/dev/null
+  fi
+  info "worldserver stopped. Start it again with: wowctl start-world"
+}
+
+cmd_start_world() {
+  local ws
+  ws="$(container worldserver all)"
+  [[ -n "$ws" ]] || die "no worldserver container in project '${PROJECT}' (deploy the stack first)"
+  docker update --restart=unless-stopped "$ws" >/dev/null
+  docker start "$ws" >/dev/null
+  info "worldserver starting (wowctl logs worldserver -f)"
+}
+
+cmd_restore() {
+  local name="${1:-}"; shift || true
+  [[ -n "$name" ]] || die "usage: wowctl restore <backup-name> [--db NAME]..."
+  ops_exec -- wow-restore "$name" "$@"   # dry run: shows what would be restored
+  echo
+  echo "This STOPS the worldserver and authserver, DROPS the databases listed above and"
+  echo "replaces them with the backup. A safety backup of the current state is taken first."
+  local answer=""
+  if [[ -t 0 ]]; then
+    read -r -p "Type the backup name to confirm: " answer
+  fi
+  [[ "$answer" == "$name" ]] || die "not confirmed - nothing changed"
+  local ws as
+  ws="$(container worldserver)"; as="$(container authserver)"
+  if [[ -n "$ws" ]]; then
+    docker update --restart=no "$ws" >/dev/null
+    info "stopping worldserver (graceful)"; docker stop -t 300 "$ws" >/dev/null
+  fi
+  if [[ -n "$as" ]]; then
+    docker update --restart=no "$as" >/dev/null
+    info "stopping authserver"; docker stop -t 30 "$as" >/dev/null
+  fi
+  ops_exec -- wow-restore "$name" --confirm-overwrite "$@"
+  for id in "$as" "$ws"; do
+    [[ -n "$id" ]] || continue
+    docker update --restart=unless-stopped "$id" >/dev/null
+    docker start "$id" >/dev/null
+  done
+  info "restore finished; servers restarted"
+}
+
+cmd_extract() {
+  local client="" output="" tag="${WOW_IMAGE_TAG:-}" threads=2
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --client) client="$2"; shift 2 ;;
+      --output) output="$2"; shift 2 ;;
+      --tag) tag="$2"; shift 2 ;;
+      --threads) threads="$2"; shift 2 ;;
+      *) die "unknown option $1" ;;
+    esac
+  done
+  [[ -d "$client" ]] || die "--client must be the WoW 3.3.5a client directory (the one containing Data/)"
+  [[ -d "$client/Data" ]] || die "no Data/ directory in ${client}"
+  [[ -n "$output" ]] || die "--output DIR is required"
+  [[ -n "$tag" ]] || die "--tag TAG (or WOW_IMAGE_TAG) is required"
+  mkdir -p "$output"
+  docker run --rm --network none \
+    --cpus "${threads}" --memory 4g \
+    --user "$(id -u):$(id -g)" \
+    -v "$(cd "$client" && pwd):/client:ro" \
+    -v "$(cd "$output" && pwd):/output" \
+    "${WOW_IMAGE_REGISTRY:-ghcr.io/mskalda}/wow-tools:${tag}" \
+    extract-client-data --client /client --output /output --threads "$threads"
+  info "done. Make the data readable for uid 1000 (e.g. chmod -R a+rX ${output}) and set CLIENT_DATA_PATH=${output}"
+}
+
+# --- main -------------------------------------------------------------------------------
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -p|--project) PROJECT="$2"; shift 2 ;;
+    -h|--help|help) usage 0 ;;
+    *) break ;;
+  esac
+done
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  status)         cmd_status ;;
+  logs)           [[ $# -ge 1 ]] || die "usage: wowctl logs <service> [args]"
+                  svc="$1"; shift; id="$(container "$svc" all)"
+                  [[ -n "$id" ]] || die "no container for service '${svc}'"
+                  docker logs "$@" "$id" ;;
+  info)           console server info ;;
+  population)     ops_exec -- wow-population "$@" ;;
+  bots)           ops_exec -- wow-population; echo; console playerbots rndbot stats ;;
+  account)        cmd_account "$@" ;;
+  console)        console "$@" ;;
+  announce)       [[ $# -ge 1 ]] || die "usage: wowctl announce <message>"; console announce "$*" ;;
+  save)           console saveall ;;
+  restart-world)  secs="${1:-60}"; [[ "$secs" =~ ^[0-9]+$ ]] || die "seconds must be a number"
+                  console server restart "$secs" ;;
+  stop-world)     cmd_stop_world "$@" ;;
+  start-world)    resolve_project; cmd_start_world ;;
+  backup)         if [[ $# -eq 0 ]]; then set -- --label manual; fi
+                  ops_exec -- wow-backup "$@" ;;
+  backups)        ops_exec -- sh -c 'ls -1 /backups | grep -v "^\." || true' ;;
+  verify-backup)  ops_exec -- wow-backup-verify "$@" ;;
+  restore)        cmd_restore "$@" ;;
+  extract-data)   cmd_extract "$@" ;;
+  "")             usage 2 ;;
+  *)              die "unknown command '${cmd}' (wowctl --help)" ;;
+esac

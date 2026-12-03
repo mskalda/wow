@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# wow-help - list the tools in the wow-ops image.
+cat <<EOF
+wow-ops (${WOW_VERSION:-dev}, revision ${WOW_REVISION:-unknown})
+
+  wow-db-bootstrap        create databases + least-privilege user, pre-upgrade backup (one-shot)
+  wow-realm-config        write acore_auth.realmlist from REALM_* variables (one-shot)
+  wow-backup              backup all game databases now   [--label NAME] [--no-prune]
+  wow-backup-verify       verify a backup                 <name|latest> [--restore-test]
+  wow-backup-scheduler    daily backup loop (backup service)
+  wow-restore             explicit restore                <name> --confirm-overwrite [--db NAME]
+  wow-account             create|password|gm|list|info (passwords via stdin)
+  wow-population          online players vs. bots         [--detail]
+
+Host-side wrapper with the same functions: deploy/bin/wowctl
+EOF

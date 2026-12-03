@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# wow-restore - EXPLICIT administrative restore of game databases from a wow-backup directory.
+#
+# usage: wow-restore <backup-dir|backup-name> --confirm-overwrite [--db NAME]... [--force] [--no-safety-backup]
+#
+#   --confirm-overwrite  required; without it the script only prints what it would do
+#   --db NAME            restore only this database (repeatable). Default: every dump in the backup
+#   --force              proceed even if characters are flagged online (e.g. after a crash)
+#   --no-safety-backup   skip the automatic "pre-restore" backup of the current state (NOT recommended)
+#
+# Stop the worldserver and authserver BEFORE restoring (wowctl restore does this for you).
+# Each target database is dropped and recreated from the dump; a safety backup of the
+# current state is taken first unless --no-safety-backup is given.
+WOW_SCRIPT=restore
+# shellcheck source=../lib/common.sh
+source /opt/wow/lib/common.sh
+
+target=""
+confirm=0
+force=0
+safety=1
+only=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --confirm-overwrite) confirm=1; shift ;;
+    --force) force=1; shift ;;
+    --no-safety-backup) safety=0; shift ;;
+    --db) only+=("$2"); shift 2 ;;
+    -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) target="$1"; shift ;;
+  esac
+done
+[[ -n "$target" ]] || die "usage: wow-restore <backup-dir|backup-name> --confirm-overwrite [--db NAME]..."
+[[ "$target" == /* ]] || target="${BACKUP_ROOT}/${target}"
+[[ -d "$target" ]] || die "backup not found: ${target}"
+
+known_db() { local d; for d in $(all_databases); do [[ "$d" == "$1" ]] && return 0; done; return 1; }
+
+dbs=()
+if (( ${#only[@]} > 0 )); then
+  for d in "${only[@]}"; do
+    known_db "$d" || die "unknown database '${d}' (allowed: $(all_databases | tr '\n' ' '))"
+    [[ -f "${target}/${d}.sql.gz" ]] || die "backup has no dump for ${d}"
+    dbs+=("$d")
+  done
+else
+  for d in $(all_databases); do
+    [[ -f "${target}/${d}.sql.gz" ]] && dbs+=("$d")
+  done
+fi
+(( ${#dbs[@]} > 0 )) || die "nothing to restore"
+
+log "backup:   ${target}"
+log "restores: ${dbs[*]}"
+if (( confirm == 0 )); then
+  log "DRY RUN - nothing changed. Re-run with --confirm-overwrite to drop and replace the databases listed above."
+  exit 0
+fi
+
+wow-backup-verify "$target"
+wait_for_db app_cnf 120
+
+online="$(sql_app -e "SELECT COUNT(*) FROM \`${DB_CHARACTERS_NAME}\`.characters WHERE online <> 0;" 2>/dev/null || echo 0)"
+if [[ "$online" != "0" && $force -eq 0 ]]; then
+  die "${online} character(s) are flagged online - stop the worldserver first (or use --force after a crash)"
+fi
+
+if (( safety == 1 )); then
+  log "taking safety backup of the current state"
+  wow-backup --label pre-restore --no-prune
+fi
+
+exec 9>"${BACKUP_ROOT}/.backup.lock"
+flock -n 9 || die "another backup or restore is running"
+
+for db in "${dbs[@]}"; do
+  log "restoring ${db}"
+  sql_app -e "DROP DATABASE IF EXISTS \`${db}\`; CREATE DATABASE \`${db}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+  gzip -dc "${target}/${db}.sql.gz" | sql_app "$db" || die "restore of ${db} failed - the safety backup is in ${BACKUP_ROOT}"
+  log "restored ${db} ($(db_table_count "$db") tables)"
+done
+log "restore complete. Start the stack again; db-import will apply any newer migrations."

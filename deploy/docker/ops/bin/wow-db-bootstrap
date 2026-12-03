@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# wow-db-bootstrap - idempotent database bootstrap, run once per deployment BEFORE db-import.
+#
+#  * creates the four databases if missing (never drops or truncates anything)
+#  * creates/updates the least-privilege application user (DB_APP_USER) and keeps its
+#    password in sync with DB_APP_PASSWORD
+#  * grants that user ALL on the game databases only (+ wowverify_* scratch DBs used by
+#    backup verification), nothing global
+#  * takes an automatic pre-upgrade backup when the deployed image revision changed
+#    (BACKUP_BEFORE_MIGRATION=1, default) and the databases already contain data
+WOW_SCRIPT=db-bootstrap
+# shellcheck source=../lib/common.sh
+source /opt/wow/lib/common.sh
+
+[[ -n "${DB_ROOT_PASSWORD:-}" ]] || die "DB_ROOT_PASSWORD is required"
+[[ -n "${DB_APP_PASSWORD:-}" ]] || die "DB_APP_PASSWORD is required"
+[[ "$DB_APP_PASSWORD" != *";"* ]] || die "DB_APP_PASSWORD must not contain ';' (AzerothCore DatabaseInfo separator)"
+(( ${#DB_APP_PASSWORD} >= 16 )) || die "DB_APP_PASSWORD must be at least 16 characters"
+(( ${#DB_ROOT_PASSWORD} >= 16 )) || die "DB_ROOT_PASSWORD must be at least 16 characters"
+
+log "waiting for database ${DB_HOST}:${DB_PORT}"
+wait_for_db root_cnf "${DB_WAIT_TIMEOUT:-600}"
+log "database is up ($(sql_root -e 'SELECT VERSION();'))"
+
+existing_tables="$(sql_root -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema IN ('${DB_AUTH_NAME}','${DB_CHARACTERS_NAME}','${DB_WORLD_NAME}','${DB_PLAYERBOTS_NAME}');")"
+log "existing tables in game databases: ${existing_tables}"
+
+pw_sql="$(sql_quote "$DB_APP_PASSWORD")"
+{
+  for db in $(all_databases); do
+    printf 'CREATE DATABASE IF NOT EXISTS `%s` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n' "$db"
+  done
+  printf "CREATE USER IF NOT EXISTS '%s'@'%%' IDENTIFIED BY %s;\n" "$DB_APP_USER" "$pw_sql"
+  printf "ALTER USER '%s'@'%%' IDENTIFIED BY %s;\n" "$DB_APP_USER" "$pw_sql"
+  for db in $(all_databases); do
+    printf "GRANT ALL PRIVILEGES ON \`%s\`.* TO '%s'@'%%';\n" "$db" "$DB_APP_USER"
+    # scratch database used only by 'wow-backup-verify --restore-test' (explicit name, no wildcard)
+    printf "GRANT ALL PRIVILEGES ON \`%s%s\`.* TO '%s'@'%%';\n" "$VERIFY_DB_PREFIX" "$db" "$DB_APP_USER"
+  done
+  printf 'FLUSH PRIVILEGES;\n'
+} | sql_root
+log "databases and application user '${DB_APP_USER}' are in place (no global privileges granted)"
+
+# --- automatic pre-upgrade backup -------------------------------------------------------
+state_file="${BACKUP_ROOT}/.deployed-revision"
+current="${WOW_REVISION:-unknown}"
+previous=""
+[[ -f "$state_file" ]] && previous="$(tr -d '[:space:]' < "$state_file")"
+
+if [[ "${BACKUP_BEFORE_MIGRATION:-1}" == "1" && "$existing_tables" -gt 0 ]]; then
+  if [[ "$current" == "unknown" ]]; then
+    log "image revision unknown (local build) - skipping automatic pre-upgrade backup"
+  elif [[ "$previous" != "$current" ]]; then
+    label="pre-upgrade-${previous:0:12}"
+    [[ -n "$previous" ]] || label="pre-upgrade-first-managed"
+    label="${label}-to-${current:0:12}"
+    log "image revision changed (${previous:-none} -> ${current}); taking backup '${label}' before migrations"
+    wow-backup --label "$label"
+  else
+    log "image revision unchanged (${current:0:12}); no pre-upgrade backup needed"
+  fi
+fi
+
+if [[ -d "$BACKUP_ROOT" && -w "$BACKUP_ROOT" ]]; then
+  printf '%s\n' "$current" > "$state_file"
+else
+  warn "${BACKUP_ROOT} not writable; cannot record deployed revision"
+fi
+log "bootstrap complete"

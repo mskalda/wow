@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# wow-backup-scheduler - long-running daily backup loop (the "backup" service).
+#
+#   BACKUP_ENABLED=1                 0 disables scheduled backups (manual ones still work)
+#   BACKUP_TIME=04:30                daily run time, HH:MM in UTC
+#   BACKUP_RESTORE_TEST_WEEKDAY=0    1-7 (Mon-Sun): also run a scratch restore test on that day; 0 = never
+#   BACKUP_RETENTION_DAILY=14        see wow-backup
+WOW_SCRIPT=backup-scheduler
+# shellcheck source=../lib/common.sh
+source /opt/wow/lib/common.sh
+
+status_file="${BACKUP_ROOT}/.last-backup-status"
+running=1
+trap 'running=0; log "stopping"; [[ -n "${sleeper:-}" ]] && kill "$sleeper" 2>/dev/null || true' TERM INT
+
+if [[ "${BACKUP_ENABLED:-1}" != "1" ]]; then
+  log "scheduled backups disabled (BACKUP_ENABLED=${BACKUP_ENABLED:-})"
+  while (( running )); do sleep 3600 & sleeper=$!; wait "$sleeper" || true; done
+  exit 0
+fi
+
+bt="${BACKUP_TIME:-04:30}"
+[[ "$bt" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die "BACKUP_TIME must be HH:MM (UTC), got '${bt}'"
+mkdir -p "$BACKUP_ROOT"
+
+next_run_epoch() {
+  local now today
+  now="$(date -u +%s)"
+  today="$(date -u -d "today ${bt}" +%s)"
+  if (( today > now )); then echo "$today"; else date -u -d "tomorrow ${bt}" +%s; fi
+}
+
+log "daily backups at ${bt} UTC into ${BACKUP_ROOT} (retention ${BACKUP_RETENTION_DAILY:-14})"
+while (( running )); do
+  target="$(next_run_epoch)"
+  log "next backup at $(date -u -d "@${target}" +%Y-%m-%dT%H:%M:%SZ)"
+  while (( running )) && (( $(date -u +%s) < target )); do
+    remaining=$(( target - $(date -u +%s) ))
+    (( remaining > 300 )) && remaining=300
+    sleep "$remaining" & sleeper=$!
+    wait "$sleeper" || true
+  done
+  (( running )) || break
+
+  if wow-backup --label daily; then
+    printf 'ok %s\n' "$(date -u +%s)" > "$status_file"
+    weekday="$(date -u +%u)"
+    if [[ "${BACKUP_RESTORE_TEST_WEEKDAY:-0}" == "$weekday" ]]; then
+      if wow-backup-verify latest --restore-test; then
+        log "weekly restore test passed"
+      else
+        printf 'restore-test-failed %s\n' "$(date -u +%s)" > "$status_file"
+        warn "weekly restore test FAILED"
+      fi
+    fi
+  else
+    printf 'failed %s\n' "$(date -u +%s)" > "$status_file"
+    warn "daily backup FAILED - will retry at the next scheduled time"
+  fi
+done

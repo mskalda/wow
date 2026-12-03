@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# wow-backup - consistent, compressed, verified logical backup of all game databases.
+#
+# usage: wow-backup [--label NAME] [--no-prune]
+#
+# Layout: ${BACKUP_ROOT}/<UTC timestamp>_<label>/
+#           acore_auth.sql.gz acore_characters.sql.gz acore_world.sql.gz acore_playerbots.sql.gz
+#           SHA256SUMS  MANIFEST
+# A backup directory only appears under its final name after it was written AND verified;
+# interrupted runs leave a ".incomplete-*" directory that is cleaned up on the next run.
+#
+# Retention (pruning never touches anything except backup directories created by this tool):
+#   BACKUP_RETENTION_DAILY  (default 14) - number of "daily" backups to keep
+#   BACKUP_RETENTION_OTHER  (default 10) - number of other (manual / pre-upgrade / pre-restore) backups to keep
+WOW_SCRIPT=backup
+# shellcheck source=../lib/common.sh
+source /opt/wow/lib/common.sh
+
+label="manual"
+prune=1
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --label) label="$2"; shift 2 ;;
+    --no-prune) prune=0; shift ;;
+    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+[[ "$label" =~ ^[A-Za-z0-9._-]{1,80}$ ]] || die "invalid label (allowed: A-Z a-z 0-9 . _ -)"
+
+mkdir -p "$BACKUP_ROOT"
+[[ -w "$BACKUP_ROOT" ]] || die "${BACKUP_ROOT} is not writable"
+
+exec 9>"${BACKUP_ROOT}/.backup.lock"
+flock -n 9 || die "another backup or restore is running"
+
+# Clean up leftovers of interrupted runs.
+find "$BACKUP_ROOT" -maxdepth 1 -type d -name '.incomplete-*' -mmin +5 -exec rm -rf {} + 2>/dev/null || true
+
+wait_for_db app_cnf 300
+
+# Disk-space guard: never fill the shared host disk. Estimate compressed size as 40% of the
+# on-disk data size (logical gzip dumps of AzerothCore DBs compress far better than that).
+db_list_sql="'${DB_AUTH_NAME}','${DB_CHARACTERS_NAME}','${DB_WORLD_NAME}','${DB_PLAYERBOTS_NAME}'"
+data_bytes="$(sql_app -e "SELECT COALESCE(SUM(data_length+index_length),0) FROM information_schema.tables WHERE table_schema IN (${db_list_sql});")"
+need_kb=$(( data_bytes * 4 / 10 / 1024 + 512 * 1024 ))
+avail_kb="$(df -Pk "$BACKUP_ROOT" | awk 'NR==2 {print $4}')"
+min_free_kb=$(( ${BACKUP_MIN_FREE_MB:-2048} * 1024 ))
+if (( avail_kb - need_kb < min_free_kb )); then
+  die "not enough free space in ${BACKUP_ROOT}: available $((avail_kb/1024)) MiB, need ~$((need_kb/1024)) MiB + reserve ${BACKUP_MIN_FREE_MB:-2048} MiB"
+fi
+
+ts="$(date -u +%Y%m%dT%H%M%SZ)"
+name="${ts}_${label}"
+work="${BACKUP_ROOT}/.incomplete-${name}"
+final="${BACKUP_ROOT}/${name}"
+mkdir -p "$work"
+trap 'rm -rf "$work"' EXIT
+
+server_version="$(sql_app -e 'SELECT VERSION();')"
+{
+  echo "name=${name}"
+  echo "label=${label}"
+  echo "created_utc=${ts}"
+  echo "image_revision=${WOW_REVISION:-unknown}"
+  echo "image_version=${WOW_VERSION:-dev}"
+  echo "mysql_server=${server_version}"
+  echo "mysqldump=$(mysqldump --version | head -n1)"
+} > "${work}/MANIFEST"
+
+cnf="$(app_cnf)"
+dumped=0
+for db in $(all_databases); do
+  tables="$(db_table_count "$db")"
+  if [[ "$tables" == "0" ]]; then
+    warn "database ${db} has no tables (not initialised yet?) - skipped"
+    echo "db.${db}.skipped=1" >> "${work}/MANIFEST"
+    continue
+  fi
+  log "dumping ${db} (${tables} tables)"
+  out="${work}/${db}.sql.gz"
+  # --single-transaction: consistent InnoDB snapshot without locking the running server.
+  # No --databases: dumps carry no CREATE DATABASE/USE, so they can be restored under any name.
+  if ! mysqldump --defaults-extra-file="$cnf" \
+        --single-transaction --quick --hex-blob \
+        --routines --triggers --events \
+        --no-tablespaces --set-gtid-purged=OFF \
+        --default-character-set=utf8mb4 \
+        "$db" | gzip -6 > "$out"; then
+    die "mysqldump of ${db} failed"
+  fi
+  {
+    echo "db.${db}.tables=${tables}"
+    echo "db.${db}.bytes=$(stat -c %s "$out")"
+  } >> "${work}/MANIFEST"
+  dumped=$((dumped + 1))
+done
+(( dumped > 0 )) || die "nothing was dumped"
+
+(cd "$work" && sha256sum -- *.sql.gz > SHA256SUMS)
+wow-backup-verify "$work" >/dev/null || die "verification of fresh backup failed"
+echo "verified=1" >> "${work}/MANIFEST"
+
+mv "$work" "$final"
+trap - EXIT
+log "backup complete: ${final} ($(human_size "$final"))"
+
+# --- retention ---------------------------------------------------------------------------
+prune_group() { # PATTERN KEEP
+  local pattern="$1" keep="$2"
+  [[ "$keep" =~ ^[0-9]+$ ]] || { warn "invalid retention value '${keep}'"; return 0; }
+  (( keep > 0 )) || return 0
+  find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
+       -regex "${BACKUP_ROOT}/[0-9]{8}T[0-9]{6}Z_${pattern}" -printf '%f\n' \
+    | sort -r | tail -n +"$((keep + 1))" \
+    | while read -r old; do
+        log "retention: removing old backup ${old}"
+        rm -rf -- "${BACKUP_ROOT:?}/${old}"
+      done
+}
+if (( prune == 1 )); then
+  prune_group 'daily' "${BACKUP_RETENTION_DAILY:-14}"
+  prune_group '(manual|pre-[A-Za-z0-9._-]+)' "${BACKUP_RETENTION_OTHER:-10}"
+fi

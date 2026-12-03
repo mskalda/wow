@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# wow-backup-verify - verify a backup directory.
+#
+# usage: wow-backup-verify <backup-dir|backup-name|latest> [--restore-test]
+#
+# Always:          SHA256 checksums, gzip integrity, mysqldump completion marker per dump.
+# --restore-test:  additionally restores every dump into a disposable scratch database
+#                  (wowverify_<db>), compares the table count with the manifest and drops
+#                  the scratch database again. Production databases are never touched.
+WOW_SCRIPT=backup-verify
+# shellcheck source=../lib/common.sh
+source /opt/wow/lib/common.sh
+
+target=""
+restore_test=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --restore-test) restore_test=1; shift ;;
+    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) target="$1"; shift ;;
+  esac
+done
+[[ -n "$target" ]] || die "usage: wow-backup-verify <backup-dir|backup-name|latest> [--restore-test]"
+
+resolve_backup() {
+  local t="$1"
+  if [[ "$t" == "latest" ]]; then
+    t="$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
+          -regex "${BACKUP_ROOT}/[0-9]{8}T[0-9]{6}Z_.+" -printf '%f\n' | sort -r | head -n1)"
+    [[ -n "$t" ]] || die "no backups found in ${BACKUP_ROOT}"
+  fi
+  [[ "$t" == /* ]] || t="${BACKUP_ROOT}/${t}"
+  [[ -d "$t" ]] || die "backup not found: ${t}"
+  printf '%s' "$t"
+}
+dir="$(resolve_backup "$target")"
+
+[[ -f "${dir}/SHA256SUMS" ]] || die "${dir}: SHA256SUMS missing"
+[[ -f "${dir}/MANIFEST" ]] || die "${dir}: MANIFEST missing"
+(cd "$dir" && sha256sum --quiet -c SHA256SUMS) || die "${dir}: checksum mismatch"
+log "checksums ok"
+
+shopt -s nullglob
+dumps=("${dir}"/*.sql.gz)
+(( ${#dumps[@]} > 0 )) || die "${dir}: no dumps"
+for f in "${dumps[@]}"; do
+  gzip -t "$f" || die "${f##*/}: gzip integrity check failed"
+  last="$(gzip -dc "$f" | tail -n 1)"
+  [[ "$last" == "-- Dump completed"* ]] || die "${f##*/}: dump is truncated (no completion marker)"
+  log "${f##*/}: gzip ok, dump complete"
+done
+
+if (( restore_test == 1 )); then
+  wait_for_db app_cnf 120
+  for f in "${dumps[@]}"; do
+    db="$(basename "$f" .sql.gz)"
+    is_identifier "$db" || die "unexpected dump name ${f##*/}"
+    scratch="${VERIFY_DB_PREFIX}${db}"
+    expected="$(grep -E "^db\.${db}\.tables=" "${dir}/MANIFEST" | cut -d= -f2)"
+    log "restore test: ${db} -> scratch database ${scratch}"
+    sql_app -e "DROP DATABASE IF EXISTS \`${scratch}\`; CREATE DATABASE \`${scratch}\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+    if ! gzip -dc "$f" | sql_app "$scratch"; then
+      sql_app -e "DROP DATABASE IF EXISTS \`${scratch}\`;" || true
+      die "restore test of ${db} failed"
+    fi
+    got="$(sql_app -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${scratch}';")"
+    sql_app -e "DROP DATABASE IF EXISTS \`${scratch}\`;"
+    if [[ -n "$expected" && "$got" != "$expected" ]]; then
+      die "restore test of ${db}: expected ${expected} tables, got ${got}"
+    fi
+    log "restore test: ${db} ok (${got} tables)"
+  done
+fi
+
+log "backup verified: ${dir}"

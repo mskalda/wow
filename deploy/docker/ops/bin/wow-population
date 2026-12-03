@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# wow-population - online population from the database, split into real players and
+# Playerbots (bot accounts are identified by the Playerbots account prefix, default "rndbot").
+#
+# usage: wow-population [--detail]
+WOW_SCRIPT=population
+# shellcheck source=../lib/common.sh
+source /opt/wow/lib/common.sh
+
+BOT_PREFIX="${PLAYERBOTS_ACCOUNT_PREFIX:-rndbot}"
+BOT_PREFIX="${BOT_PREFIX^^}"
+[[ "$BOT_PREFIX" =~ ^[A-Z0-9_]{1,16}$ ]] || die "invalid PLAYERBOTS_ACCOUNT_PREFIX"
+C="\`${DB_CHARACTERS_NAME}\`"
+A="\`${DB_AUTH_NAME}\`"
+wait_for_db app_cnf 60
+
+read -r online bots_online bot_chars bot_accounts real_accounts < <(sql_app -e "
+SELECT
+  (SELECT COUNT(*) FROM ${C}.characters WHERE online <> 0),
+  (SELECT COUNT(*) FROM ${C}.characters c JOIN ${A}.account a ON a.id = c.account
+     WHERE c.online <> 0 AND a.username LIKE '${BOT_PREFIX}%'),
+  (SELECT COUNT(*) FROM ${C}.characters c JOIN ${A}.account a ON a.id = c.account
+     WHERE a.username LIKE '${BOT_PREFIX}%'),
+  (SELECT COUNT(*) FROM ${A}.account WHERE username LIKE '${BOT_PREFIX}%'),
+  (SELECT COUNT(*) FROM ${A}.account WHERE username NOT LIKE '${BOT_PREFIX}%');")
+
+printf 'online characters : %s\n' "$online"
+printf '  real players    : %s\n' "$(( online - bots_online ))"
+printf '  playerbots      : %s\n' "$bots_online"
+printf 'bot characters    : %s (on %s bot accounts)\n' "$bot_chars" "$bot_accounts"
+printf 'real accounts     : %s\n' "$real_accounts"
+
+if [[ "${1:-}" == "--detail" ]]; then
+  echo
+  echo "online bots by faction (race-based):"
+  sql_app -e "SELECT IF(c.race IN (1,3,4,7,11),'Alliance','Horde'), COUNT(*)
+    FROM ${C}.characters c JOIN ${A}.account a ON a.id=c.account
+    WHERE c.online<>0 AND a.username LIKE '${BOT_PREFIX}%' GROUP BY 1 ORDER BY 1;" \
+    | while IFS=$'\t' read -r f n; do printf '  %-9s %s\n' "$f" "$n"; done
+  echo "online bots by level bracket:"
+  sql_app -e "SELECT CONCAT(LPAD(FLOOR((c.level-1)/10)*10+1,2,' '),'-',FLOOR((c.level-1)/10)*10+10), COUNT(*)
+    FROM ${C}.characters c JOIN ${A}.account a ON a.id=c.account
+    WHERE c.online<>0 AND a.username LIKE '${BOT_PREFIX}%' GROUP BY 1 ORDER BY 1;" \
+    | while IFS=$'\t' read -r b n; do printf '  %-9s %s\n' "$b" "$n"; done
+  echo "online bots by class:"
+  sql_app -e "SELECT ELT(c.class,'Warrior','Paladin','Hunter','Rogue','Priest','Death Knight','Shaman','Mage','Warlock','','Druid'), COUNT(*)
+    FROM ${C}.characters c JOIN ${A}.account a ON a.id=c.account
+    WHERE c.online<>0 AND a.username LIKE '${BOT_PREFIX}%' GROUP BY c.class ORDER BY c.class;" \
+    | while IFS=$'\t' read -r k n; do printf '  %-13s %s\n' "$k" "$n"; done
+fi
