@@ -40,10 +40,12 @@ worldserver waits.
 
 ## 2. Make the images pullable
 
-The images are pushed to `ghcr.io/mskalda/wow-{worldserver,authserver,db-import,tools,ops}` by GitHub Actions. Check
-the visibility of the packages at <https://github.com/mskalda?tab=packages>.
+The images are pushed to `ghcr.io/mskalda/wow-{worldserver,authserver,db-import,tools,ops}` by GitHub Actions. As of
+the first published build (2026-12-04) all five packages are **public** (they inherited the repository's visibility;
+an anonymous pull works), so no registry login is needed. Check at <https://github.com/mskalda?tab=packages> if you
+ever change the repository or package visibility.
 
-- **Public packages** (simplest; the images contain only GPL code and no Blizzard data): nothing to do.
+- **Public packages** (simplest; the images contain only open-source GPL/AGPL code and no Blizzard data): nothing to do.
 - **Private packages**: on the VPS, log the Docker daemon user Coolify uses (root) in to GHCR with a classic personal
   access token that has only `read:packages`:
 
