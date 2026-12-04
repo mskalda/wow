@@ -8,7 +8,7 @@
 #                                                                  'wowctl account gm' which uses
 #                                                                  the live console command)
 #   wow-account list [--all]                                     (--all includes bot accounts)
-#   wow-account info <username>
+#   wow-account info <username>                                 (incl. characters + GUIDs)
 #
 # Accounts are written exactly like AccountMgr::CreateAccount / ChangePassword do (same
 # columns, SRP6 salt+verifier, realmcharacters init). Passwords are read from stdin, never
@@ -125,10 +125,15 @@ SQL
     [[ $# -eq 1 ]] || usage 2
     user="$(valid_user "$1")"
     wait_for_db app_cnf 60
+    id="$(account_id "$user")"
+    [[ -n "$id" ]] || die "account ${user} does not exist"
     sql_app "$DB_AUTH_NAME" -e "SELECT CONCAT('id=',a.id,' username=',a.username,' gm=',COALESCE(MAX(aa.gmlevel),0),
       ' expansion=',a.expansion,' online=',a.online,' locked=',a.locked,' joined=',a.joindate,' last_login=',COALESCE(a.last_login,'-'),
       ' characters=',(SELECT COUNT(*) FROM \`${DB_CHARACTERS_NAME}\`.characters c WHERE c.account=a.id))
       FROM account a LEFT JOIN account_access aa ON aa.id=a.id WHERE a.username='${user}' GROUP BY a.id;"
+    # characters.guid is what e.g. AHBOT_GUIDS needs
+    sql_app "$DB_CHARACTERS_NAME" -e "SELECT CONCAT('  character guid=',guid,' name=',name,' level=',level,
+      ' race=',race,' class=',class,' online=',online) FROM characters WHERE account=${id} ORDER BY guid;"
     ;;
   ""|-h|--help|help) usage 0 ;;
   *) die "unknown command '${cmd}' (try --help)" ;;

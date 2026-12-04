@@ -1,3 +1,5 @@
+> **mskalda/wow** — self-hosted WotLK 3.3.5a realm with Playerbots (Docker/Coolify): see the [deployment README](https://github.com/mskalda/wow/blob/main/README.md). The upstream AzerothCore README follows.
+
 # ![logo](https://raw.githubusercontent.com/azerothcore/azerothcore.github.io/master/images/logo-github.png) AzerothCore
 
 [![Contributor Covenant](https://img.shields.io/badge/Contributor%20Covenant-2.1-4baaaa.svg)](CODE_OF_CONDUCT.md)

@@ -27,7 +27,7 @@
 #   save                           save all online players ("saveall")
 #   restart-world [seconds]        graceful restart with in-game countdown (default 60)
 #   stop-world [seconds]           graceful shutdown with countdown; stays stopped
-#   start-world                    start a worldserver stopped with stop-world
+#   start-world                    start world (+ auth) servers stopped by stop-world/restore
 # Backups (docs/BACKUP_RESTORE.md)
 #   backup [--label NAME]          manual backup now (label default: manual)
 #   backups                        list backups
@@ -187,6 +187,13 @@ cmd_start_world() {
   local ws
   ws="$(container worldserver all)"
   [[ -n "$ws" ]] || die "no worldserver container in project '${PROJECT}' (deploy the stack first)"
+  local as
+  as="$(container authserver all)"
+  if [[ -n "$as" && -z "$(container authserver)" ]]; then
+    docker update --restart=unless-stopped "$as" >/dev/null
+    docker start "$as" >/dev/null
+    info "authserver started"
+  fi
   docker update --restart=unless-stopped "$ws" >/dev/null
   docker start "$ws" >/dev/null
   info "worldserver starting (wowctl logs worldserver -f)"
@@ -214,7 +221,11 @@ cmd_restore() {
     docker update --restart=no "$as" >/dev/null
     info "stopping authserver"; docker stop -t 30 "$as" >/dev/null
   fi
-  ops_exec -- wow-restore "$name" --confirm-overwrite "$@"
+  if ! ops_exec -- wow-restore "$name" --confirm-overwrite "$@"; then
+    info "restore FAILED (see above). World and auth servers were left STOPPED on purpose."
+    info "If it failed before any 'restoring <db>' line, nothing was changed: run 'wowctl start-world'."
+    die "otherwise restore again (e.g. the pre-restore safety backup, see 'wowctl backups') before starting"
+  fi
   for id in "$as" "$ws"; do
     [[ -n "$id" ]] || continue
     docker update --restart=unless-stopped "$id" >/dev/null

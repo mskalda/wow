@@ -72,6 +72,24 @@ jobs:
           python3 deploy/tests/test_srp6.py
           python3 deploy/tests/check_conf_keys.py .
 
+      - name: secret and asset scan
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(git ls-files deploy docs README.md modules/CUSTOM_MODULES.md \
+            .github/workflows/wow-images.yml)
+          tokens='ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gh[ousr]_[A-Za-z0-9]{30,}'
+          keys='-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}'
+          if grep -nE -- "${tokens}|${keys}" "${files[@]}"; then
+            echo "::error::token or private key pattern found"; exit 1
+          fi
+          if git ls-files | grep -E '(^|/)\.env$|\.sql\.gz$|^deploy/backups/|\.(MPQ|mpq)$|(^|/)client-data/'; then
+            echo "::error::env file, dump, backup or client data is tracked"; exit 1
+          fi
+          if grep -nE '^(DB_ROOT_PASSWORD|DB_APP_PASSWORD)=.+' deploy/.env.example; then
+            echo "::error::deploy/.env.example must not contain password values"; exit 1
+          fi
+          echo "no secrets, dumps or client data in the repository"
+
       - name: compose files
         env:
           WOW_IMAGE_TAG: validate

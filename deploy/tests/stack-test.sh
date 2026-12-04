@@ -176,6 +176,7 @@ list="$(wowctl account list 2>&1)"
 check "account list shows GM level 3" matches "$list" 'CITESTGM +3 '
 check "account list shows GM level 2" matches "$list" 'CITEST1 +2 '
 check "wowctl account info" contains "$(wowctl account info citest1 2>&1)" "username=CITEST1"
+check_not "account info of an unknown account fails" wowctl account info citestnobody
 check "wowctl population" contains "$(wowctl population 2>&1)" "online characters : 0"
 check "wowctl status" wowctl status
 
@@ -222,6 +223,11 @@ check "data survives redeploy" probe "$PLAYER_PW2" citest1 --expect-realm Azerot
 dc exec -T backup sh -c 'echo 0000000000000000000000000000000000000000 > /backups/.deployed-revision'
 check "db-init after a revision change" dc run --rm db-init
 check "pre-upgrade backup created" matches "$(backups_ls)" '_pre-upgrade-000000000000-to-[0-9a-f]{12}$'
+check "database container restart" dc restart database
+check "database healthy after restart" wait_health database 300
+check "authserver container restart" dc restart authserver
+check "authserver healthy after restart" wait_health authserver 300
+check "data survives container restarts" probe "$PLAYER_PW2" citest1 --expect-realm Azeroth
 
 log "9. limits, ports, isolation, hardening"
 check "limits: database 2 CPU / 2 GiB, no swap" equals "$(limits database)" "2000000000 2147483648 2147483648"
