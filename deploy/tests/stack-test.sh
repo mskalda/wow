@@ -85,8 +85,11 @@ wait_health() { # wait_health SERVICE TIMEOUT
   echo "$1 not healthy after $2s (status: ${s:-none})"; return 1
 }
 listen_ports() { # hex ports in LISTEN state inside a container
+  # 0B00007F = 127.0.0.11: Docker's embedded DNS resolver listens there on a random port in
+  # every container attached to a user-defined network; it is not opened by the service.
   docker exec "$(cid "$1")" cat /proc/net/tcp /proc/net/tcp6 2>/dev/null \
-    | awk '$4 == "0A" { split($2, a, ":"); print a[2] }' | sort -u | tr '\n' ' ' | sed 's/ $//'
+    | awk '$4 == "0A" { split($2, a, ":"); if (a[1] != "0B00007F") print a[2] }' \
+    | sort -u | tr '\n' ' ' | sed 's/ $//'
 }
 limits() { docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' "$(cid "$1")"; }
 

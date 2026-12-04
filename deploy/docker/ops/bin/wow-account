@@ -91,7 +91,9 @@ INSERT INTO realmcharacters (realmid, acctid, numchars)
   LEFT JOIN realmcharacters ON acctid = account.id WHERE acctid IS NULL;
 SQL
     log "account ${user} created (id $(account_id "$user"))"
-    (( gm > 0 )) && set_gm "$user" "$gm" "${REALM_ID_FOR_GM:--1}"
+    if (( gm > 0 )); then
+      set_gm "$user" "$gm" "${REALM_ID_FOR_GM:--1}"
+    fi
     ;;
   password)
     [[ $# -eq 1 ]] || usage 2
